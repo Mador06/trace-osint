@@ -117,20 +117,66 @@ def check_site(username, name, meta):
     return {"site": name, "url": url, "found": found, "status": status}
 
 def check_email_breach_proxynova(email):
-    """Search ProxyNova's COMB breach database."""
+    """Search ProxyNova's COMB breach database. Strict filter on exact email match."""
+    email_lower = email.strip().lower()
     try:
         r = requests.get(
             "https://api.proxynova.com/comb",
-            params={"query": email, "start": 0, "limit": 15},
+            params={"query": email_lower, "start": 0, "limit": 200},
             headers={"User-Agent": UA}, timeout=HTTP_TIMEOUT,
         )
         if r.status_code == 200:
             data = r.json()
-            return {"source": "ProxyNova COMB", "count": data.get("count", 0),
-                    "lines": data.get("lines", [])[:15]}
+            raw = data.get("lines", [])
+            matched = []
+            for line in raw:
+                parts = line.split(":", 1)
+                if len(parts) != 2:
+                    continue
+                left = parts[0].strip().lower()
+                right = parts[1].strip()
+                if left == email_lower and right and right != email_lower:
+                    matched.append(f"{left}:{right}")
+            return {"source": "ProxyNova COMB",
+                    "total_raw": data.get("count", 0),
+                    "count": len(matched),
+                    "lines": matched[:40]}
     except Exception as e:
         return {"source": "ProxyNova COMB", "error": str(e)[:80]}
     return {"source": "ProxyNova COMB", "count": 0, "lines": []}
+
+def check_email_xposedornot(email):
+    """XposedOrNot public API: lists breaches where email appeared, no key required."""
+    try:
+        r = requests.get(f"https://api.xposedornot.com/v1/check-email/{email}",
+                         headers={"User-Agent": UA}, timeout=HTTP_TIMEOUT)
+        if r.status_code == 200:
+            data = r.json()
+            breaches = data.get("breaches", [])
+            flat = []
+            for b in breaches:
+                if isinstance(b, list):
+                    flat.extend(b)
+                else:
+                    flat.append(str(b))
+            return {"source": "XposedOrNot", "found": bool(flat), "breaches": flat}
+        if r.status_code == 404:
+            return {"source": "XposedOrNot", "found": False, "breaches": []}
+    except Exception as e:
+        return {"source": "XposedOrNot", "error": str(e)[:80]}
+    return {"source": "XposedOrNot", "found": False, "breaches": []}
+
+def check_email_breach_analytics(email):
+    """XposedOrNot detailed analytics: year-by-year breach count + severity."""
+    try:
+        r = requests.get("https://api.xposedornot.com/v1/breach-analytics",
+                         params={"email": email},
+                         headers={"User-Agent": UA}, timeout=HTTP_TIMEOUT)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
 
 def check_email_gravatar(email):
     h = hashlib.sha256(email.strip().lower().encode()).hexdigest()
@@ -336,7 +382,7 @@ function runUsername(q, out){
   es.addEventListener('done',ev=>{es.close(); meta.textContent='fini : '+found+' trouves / '+total+' sondes';});
 }
 async function runEmail(q, out){
-  out.appendChild(card('email scope','<p style="color:var(--mu)">interrogation gravatar + breach DB + DNS...</p>'));
+  out.appendChild(card('email scope','<p style="color:var(--mu)">gravatar + XposedOrNot + ProxyNova COMB + DNS...</p>'));
   const r=await fetch('/api/email?q='+encodeURIComponent(q)).then(r=>r.json());
   const g=r.gravatar;
   let gh='<div class="row">';
@@ -350,12 +396,42 @@ async function runEmail(q, out){
   } else { gh+='<span class="chip">gravatar <b>vide</b></span>'; }
   gh+='</div>';
   out.appendChild(card('gravatar', gh));
+
+  // Breaches via XposedOrNot (lists where email was pwned)
+  const x=r.xposed||{};
+  let xh='<div class="row"><span class="chip">source <b>XposedOrNot</b></span>';
+  if(x.breaches && x.breaches.length){
+    xh+='<span class="chip">leaks <b>'+x.breaches.length+'</b></span></div>';
+    xh+='<div class="row" style="margin-top:.6rem">';
+    for(const b of x.breaches){
+      xh+='<span class="chip" style="color:#ff2d95;border-color:#ff2d95;background:#1b1020"><b>'+esc(b)+'</b></span>';
+    }
+    xh+='</div>';
+    const a=r.analytics||{};
+    if(a && a.BreachMetrics){
+      const risk = a.BreachMetrics.risk;
+      if(risk && risk[0]){
+        xh+='<div class="row" style="margin-top:.6rem"><span class="chip">score risque <b>'+esc(risk[0].risk_score||'?')+'</b></span><span class="chip">niveau <b>'+esc(risk[0].risk_label||'?')+'</b></span></div>';
+      }
+    }
+  } else {
+    xh+='</div><p style="color:var(--mu)">pas trouve dans les breaches indexees XposedOrNot.</p>';
+  }
+  out.appendChild(card('breaches (dans quelles fuites)', xh));
+
+  // Credentials via ProxyNova COMB (filtered strict on this exact email)
   const b=r.breach||{};
-  let bh='<div class="row"><span class="chip">source <b>'+esc(b.source||'?')+'</b></span><span class="chip">total <b>'+(b.count||0)+'</b></span></div>';
+  let bh='<div class="row"><span class="chip">source <b>ProxyNova COMB</b></span>';
+  bh+='<span class="chip">matchs exacts <b>'+(b.count||0)+'</b></span>';
+  if(b.total_raw) bh+='<span class="chip">total domaine <b>'+b.total_raw+'</b></span>';
+  bh+='</div>';
   if(b.lines && b.lines.length){
+    bh+='<p style="color:#ff8a3d;font-size:.85rem;margin:.6rem 0 .2rem">format: <code>email:password_leake</code> &middot; change ces mots de passe partout.</p>';
     bh+='<pre>'+esc(b.lines.join('\\n'))+'</pre>';
-  } else bh+='<p style="color:var(--mu)">aucun leak visible.</p>';
-  out.appendChild(card('breach lookup', bh));
+  } else {
+    bh+='<p style="color:var(--mu)">aucun credential en clair trouve pour cet email exact. Ca ne veut pas dire pas leak - juste pas dans la COMB.</p>';
+  }
+  out.appendChild(card('credentials leakes (passwords)', bh));
 }
 async function runIp(q, out){
   out.appendChild(card('ip scope','<p style="color:var(--mu)">geoloc, ISP, flags proxy/VPN...</p>'));
@@ -433,10 +509,14 @@ def api_email():
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_g = pool.submit(check_email_gravatar, q)
         f_b = pool.submit(check_email_breach_proxynova, q)
+        f_x = pool.submit(check_email_xposedornot, q)
+        f_a = pool.submit(check_email_breach_analytics, q)
         return jsonify({
             "email": q,
             "gravatar": f_g.result(),
             "breach": f_b.result(),
+            "xposed": f_x.result(),
+            "analytics": f_a.result(),
         })
 
 @app.route("/api/ip")
